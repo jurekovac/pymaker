@@ -30,6 +30,11 @@ from web3.exceptions import BlockNotFound, BlockNumberOutOfRange
 from web3.types import HexBytes, HexStr
 from web3.method import Method
 from web3._utils.method_formatters import (type_aware_apply_formatters_to_dict, to_integer_if_hex, apply_formatter_if, is_not_null, to_hexbytes, to_checksum_address, is_string, RPC)
+try:
+    # web3 >= 7.7: subscription messages are delivered only for subscriptions known to w3.subscription_manager
+    from web3.utils.subscriptions import NewHeadsSubscription
+except ImportError:
+    NewHeadsSubscription = None
 
 from pymaker import register_filter_thread, any_filter_thread_present, stop_all_filter_threads, all_filter_threads_alive
 from pymaker.util import AsyncCallback
@@ -506,6 +511,18 @@ class Lifecycle:
 
                         subscribe_method = Method(RPC.eth_subscribe, result_formatters=get_formatters, is_property=False).__get__(w3ws.eth)
                         subscription_id = await subscribe_method("newHeads")
+
+                        """
+                        web3 >= 7.7 drops messages of subscriptions not registered with w3.subscription_manager
+                        (process_subscriptions yields nothing). Register this raw subscription the way
+                        SubscriptionManager.subscribe does, keeping the block formatters above.
+                        """
+                        if NewHeadsSubscription is not None and hasattr(w3ws, 'subscription_manager'):
+                            new_heads_subscription = NewHeadsSubscription()
+                            new_heads_subscription.manager = w3ws.subscription_manager
+                            w3ws.subscription_manager._validate_and_normalize_label(new_heads_subscription)
+                            new_heads_subscription._id = subscription_id
+                            w3ws.subscription_manager._add_subscription(new_heads_subscription)
 
                         self.logger.info(f"Lifecycle: subscribed to newHeads. Subscription id: {subscription_id}")
                     except asyncio.exceptions.TimeoutError as err:
