@@ -458,11 +458,22 @@ class Lifecycle:
 
                 self.logger.info(f"Lifecycle: connecting to: {endpoint_uri}")
                 call_timeout = 60
-                async for w3ws in AsyncWeb3(WebSocketProvider(endpoint_uri, request_timeout=call_timeout, websocket_kwargs={"open_timeout": call_timeout, "close_timeout": call_timeout, "ping_timeout": call_timeout})):
+                provider = WebSocketProvider(endpoint_uri, request_timeout=call_timeout, websocket_kwargs={"open_timeout": call_timeout, "close_timeout": call_timeout, "ping_timeout": call_timeout})
+                w3ws = AsyncWeb3(provider)
+                connected = False
+                # explicit loop instead of `async for w3ws in AsyncWeb3(...)`: its iterator reconnects (unbounded) before
+                # yielding, so a terminated thread opened one more connection that was never closed
+                while True:
                     if self.terminated_internally or self.terminated_externally or self.fatal_termination:
                         self.logger.warning(f"Lifecycle: terminated internally: {self.terminated_internally} or externally: {self.terminated_externally}")
                         break
                     try:
+                        if connected:
+                            self.logger.warning(f"Lifecycle: reconnecting to: {endpoint_uri}")
+                            await asyncio.wait_for(provider.disconnect(), timeout=call_timeout)
+                        # set before connecting, so a timed out connect is cleaned up before the next attempt too
+                        connected = True
+                        await asyncio.wait_for(provider.connect(), timeout=call_timeout)
                         if not await asyncio.wait_for(w3ws.is_connected(), timeout=call_timeout):
                             self.logger.info(f"Lifecycle: connecting provider to {endpoint_uri}")
                             await asyncio.wait_for(w3ws.provider.connect(), timeout=call_timeout)
@@ -521,7 +532,7 @@ class Lifecycle:
                             msg += f"     {t}\n"
                         self.logger.info(f"{msg}")
                         self.terminated_internally = True
-                        continue
+                        break
 
                     while True:
                         if self.terminated_internally or self.terminated_externally or self.fatal_termination:
@@ -529,9 +540,16 @@ class Lifecycle:
                             break
 
                         try:
-                            async for response in w3ws.socket.process_subscriptions():
-                                if self.terminated_internally or self.terminated_externally or self.fatal_termination:
+                            stream = w3ws.socket.process_subscriptions()
+                            while not (self.terminated_internally or self.terminated_externally or self.fatal_termination):
+                                try:
+                                    # bounded wait, so a watcher on a stalled subscription still notices termination
+                                    # (it only cancels the subscription queue get, no message is lost)
+                                    response = await asyncio.wait_for(anext(stream), timeout=5)
+                                except asyncio.exceptions.TimeoutError:
                                     continue
+                                except StopAsyncIteration:
+                                    break
 
                                 subscription = response.get('subscription')
                                 if subscription != subscription_id:
@@ -556,6 +574,11 @@ class Lifecycle:
                             self.terminated_internally = True
                             break
                     self.logger.info(f"Lifecycle: subscribe newHeads finished.")
+
+                try:
+                    await asyncio.wait_for(provider.disconnect(), timeout=call_timeout)
+                except Exception as err:
+                    self.logger.warning(f"Lifecycle: disconnect failed: {type(err)}: {err}")
                 self.logger.info(f"Lifecycle: get_event loop finished.")
 
             asyncio.new_event_loop().run_until_complete(get_event())
@@ -569,6 +592,8 @@ class Lifecycle:
             else:
                 block_watch_function = new_block_watch
 
+            # arm the no-new-blocks watchdog in _main_loop also for a watcher that never delivers its first block
+            self._last_block_time = datetime.datetime.now(tz=pytz.UTC)
             block_filter = threading.Thread(target=block_watch_function, daemon=True)
             block_filter.start()
             register_filter_thread(block_filter)
@@ -707,7 +732,7 @@ class Lifecycle:
                     is_syncing = self.web3.eth.syncing
 
                 if not is_syncing:
-                    self.logger.fatal("Lifecycle: No new blocks received for 300 seconds, the keeper will terminate")
+                    self.logger.fatal("Lifecycle: No new blocks received for 60 seconds, the keeper will terminate")
                     self.fatal_termination = True
                     break
         self.logger.warning("Lifecycle: Keeper logic ended main loop")
