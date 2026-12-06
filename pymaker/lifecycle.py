@@ -21,6 +21,7 @@ import threading
 import time
 import traceback
 import asyncio
+from typing import Optional
 
 import pytz
 from pymaker.sign import eth_sign
@@ -87,12 +88,15 @@ class Lifecycle:
     """
     logger = logging.getLogger()
 
-    # seconds without a delivered block before the watchdog acts
+    # default seconds without a new block before the watchdog terminates the keeper
     NO_BLOCK_TIMEOUT = 60
-    # check_node_block_on_timeout: seconds between two node block number checks during one quiet gap
-    NODE_BLOCK_RECHECK_SECONDS = 10
 
-    def __init__(self, web3: Web3 = None, check_node_block_on_timeout: bool = False):
+    def __init__(self, web3: Web3 = None, no_block_timeout: Optional[float] = None):
+        if no_block_timeout is None:
+            no_block_timeout = self.NO_BLOCK_TIMEOUT
+        if isinstance(no_block_timeout, bool) or not isinstance(no_block_timeout, (int, float)) or not no_block_timeout > 0:
+            raise ValueError(f"Lifecycle: no_block_timeout must be a positive number of seconds, got {no_block_timeout!r}")
+
         self.web3 = web3
 
         self.do_wait_for_sync = True
@@ -111,10 +115,8 @@ class Lifecycle:
         self.new_block_callback_use_latest = False
         """ Use eth_subscribe for new blocks instead of eth_newBlockFilter. (e.g. Erigon does not support eth_filter) """
         self.subscribe_new_heads = False
-        """ After NO_BLOCK_TIMEOUT seconds without a block, ask the node for its latest block number and keep running while
-        the node has no newer block than the last delivered one (a quiet chain), instead of terminating at once.
-        Off by default: the watchdog then terminates after NO_BLOCK_TIMEOUT seconds as before. """
-        self.check_node_block_on_timeout = check_node_block_on_timeout
+        """ Seconds without a new block before the watchdog terminates the keeper (unless the node is syncing). """
+        self.no_block_timeout = no_block_timeout
 
         self.terminated_internally = False
         self.terminated_externally = False
@@ -127,11 +129,6 @@ class Lifecycle:
         # whether AsyncCallback later skips the keeper's block callback.
         self._last_subscribed_block_number = None
         self._last_subscribed_block_hash = None
-        # check_node_block_on_timeout state of the current quiet gap (keyed by its _last_block_time); times are time.monotonic()
-        self._node_check_gap_start = None
-        self._node_check_next = None
-        self._node_undelivered_block = None
-        self._node_undelivered_deadline = None
 
     def __enter__(self):
         return self
@@ -763,98 +760,14 @@ class Lifecycle:
             #
             # TODO the same thing could possibly happen if we watch any event other than
             # TODO a new block. if that happens, we have no reliable way of detecting it now.
-            if self._last_block_time and (datetime.datetime.now(tz=pytz.UTC) - self._last_block_time).total_seconds() > self.NO_BLOCK_TIMEOUT:
-                if self.check_node_block_on_timeout:
-                    # a quiet chain (no newer block on the node) is no dead subscription: keep running
-                    if not self._node_has_undelivered_block():
-                        continue
-                    self.fatal_termination = True
-                    self.logger.fatal(f"Lifecycle: No new blocks received for {self.NO_BLOCK_TIMEOUT} seconds, the keeper will terminate")
-                    break
-
+            if self._last_block_time and (datetime.datetime.now(tz=pytz.UTC) - self._last_block_time).total_seconds() > self.no_block_timeout:
                 if self.skip_syncing_check:
                     is_syncing = False
                 else:
                     is_syncing = self.web3.eth.syncing
 
                 if not is_syncing:
-                    self.logger.fatal(f"Lifecycle: No new blocks received for {self.NO_BLOCK_TIMEOUT} seconds, the keeper will terminate")
+                    self.logger.fatal(f"Lifecycle: No new blocks received for {self.no_block_timeout:g} seconds, the keeper will terminate")
                     self.fatal_termination = True
                     break
         self.logger.warning("Lifecycle: Keeper logic ended main loop")
-
-    def _node_has_undelivered_block(self) -> bool:
-        """True when the block watcher looks dead: the node has a block newer than the last delivered one.
-
-        Called by the watchdog (check_node_block_on_timeout) after NO_BLOCK_TIMEOUT seconds without a block. The node is
-        asked (syncing, then block number) at most once every NODE_BLOCK_RECHECK_SECONDS per quiet gap. A newer block on
-        the node is confirmed at a later check, NODE_BLOCK_RECHECK_SECONDS after it was first seen, so a block that is only
-        in flight to the subscription does not terminate the keeper. The delivered height is read after the node call,
-        and a block delivered meanwhile ends the gap. Without a delivered block number (the watcher never delivered a
-        block, or the HTTP filter mode which delivers no numbers) or when a node call fails, it returns True: the
-        watchdog terminates as before.
-        """
-        if not isinstance(self._last_subscribed_block_number, int):
-            self.logger.warning("Lifecycle: no delivered block number to compare with the node's latest block")
-            return True
-
-        gap_start = self._last_block_time
-        if self._node_check_gap_start != gap_start:
-            # a block arrived since the last check (or the first check): a new quiet gap
-            self._node_check_gap_start = gap_start
-            self._node_check_next = None
-            self._node_undelivered_block = None
-            self._node_undelivered_deadline = None
-        elif self._node_check_next is not None and time.monotonic() < self._node_check_next:
-            return False
-
-        try:
-            is_syncing = False if self.skip_syncing_check else self.web3.eth.syncing
-            node_block = None if is_syncing else int(self.web3.eth.block_number)
-        except Exception as err:
-            self.logger.warning(f"Lifecycle: node syncing / block number check failed: {type(err).__name__}: {err}")
-            return True
-
-        # decide on the state after the node calls: a block delivered meanwhile ends the gap
-        observed = time.monotonic()
-        first_check = self._node_check_next is None
-        self._node_check_next = observed + self.NODE_BLOCK_RECHECK_SECONDS
-        if self._last_block_time != gap_start:
-            return False
-        if is_syncing:
-            return False
-        last_delivered = self._last_subscribed_block_number
-        if not isinstance(last_delivered, int):
-            self.logger.warning("Lifecycle: no delivered block number to compare with the node's latest block")
-            return True
-        quiet_seconds = (datetime.datetime.now(tz=pytz.UTC) - gap_start).total_seconds()
-
-        if node_block <= last_delivered:
-            if self._node_undelivered_block is not None:
-                self.logger.info(f"Lifecycle: node back at #{node_block} (last received #{last_delivered}), "
-                                 f"dropping the unconfirmed block #{self._node_undelivered_block}")
-            self._node_undelivered_block = None
-            self._node_undelivered_deadline = None
-            message = (f"Lifecycle: No new blocks received for {quiet_seconds:.0f} seconds, but the node has no newer block "
-                       f"(node #{node_block}, last received #{last_delivered}): quiet chain, the keeper keeps running")
-            if first_check:
-                self.logger.info(message)
-            else:
-                self.logger.debug(message)
-            return False
-
-        if self._node_undelivered_block is None or node_block < self._node_undelivered_block:
-            # first sighting, or a lower newer head than the remembered one: its own confirmation window
-            self._node_undelivered_block = node_block
-            self._node_undelivered_deadline = observed + self.NODE_BLOCK_RECHECK_SECONDS
-            self.logger.warning(f"Lifecycle: node has block #{node_block}, last received #{last_delivered}; "
-                                f"re-checking in {self.NODE_BLOCK_RECHECK_SECONDS} seconds")
-            return False
-
-        if observed < self._node_undelivered_deadline:
-            return False
-
-        self.logger.warning(f"Lifecycle: node has block #{node_block}, last received #{last_delivered} for {quiet_seconds:.0f} seconds: "
-                            f"block subscription is not delivering")
-        # last re-check right before the watchdog sets fatal_termination: a block delivered just now ends the gap
-        return self._last_block_time == gap_start
